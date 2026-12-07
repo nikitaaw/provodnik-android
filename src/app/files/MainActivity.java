@@ -11,17 +11,25 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Environment;
+import android.media.ThumbnailUtils;
+import android.provider.MediaStore;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.text.format.Formatter;
+import android.util.LruCache;
+import android.util.Size;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -48,6 +56,8 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import app.files.sys.FilesProvider;
 import app.files.ui.Ui;
@@ -78,6 +88,15 @@ public class MainActivity extends Activity {
     private String query = "";
 
     private SharedPreferences prefs;
+    private boolean thumbs = false;
+    private final LruCache<String, Bitmap> thumbCache = new LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        @Override
+        protected int sizeOf(String key, Bitmap value) {
+            return value.getByteCount();
+        }
+    };
+    private final ExecutorService thumbPool = Executors.newFixedThreadPool(2);
+    private final Handler uiThread = new Handler(Looper.getMainLooper());
     private boolean loadFailed = false;
     private int sdk;
     private String lastError = "";
@@ -131,6 +150,7 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("files", MODE_PRIVATE);
         sort = prefs.getString("sort", "name");
         hidden = prefs.getBoolean("hidden", false);
+        thumbs = prefs.getBoolean("thumbs", false);
 
         sdk = Build.VERSION.SDK_INT;
         root = pickRoot();
@@ -145,6 +165,12 @@ public class MainActivity extends Activity {
         }
         buildUi();
         refresh();
+    }
+
+    @Override
+    protected void onDestroy() {
+        thumbPool.shutdownNow();
+        super.onDestroy();
     }
 
     @Override
@@ -484,10 +510,28 @@ public class MainActivity extends Activity {
         row.setMinimumHeight(Ui.dp(this, 56));
         row.setBackground(Ui.ripple(Color.TRANSPARENT, this, 10, p.accentSoft));
 
-        TextView icon = Ui.text(this, glyphFor(e), 20, p.fg);
-        icon.setGravity(Gravity.CENTER);
-        icon.setWidth(Ui.dp(this, 34));
-        row.addView(icon);
+        FrameLayout slot = new FrameLayout(this);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 46), Ui.dp(this, 44));
+        row.addView(slot, slp);
+
+        boolean media = !e.isDir && (e.mime.startsWith("image/") || e.mime.startsWith("video/"));
+        if (thumbs && media) {
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setBackground(Ui.round(p.surface, this, 6));
+            iv.setTag(e.file.getAbsolutePath());
+            FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
+                    Ui.dp(this, 40), Ui.dp(this, 40), Gravity.CENTER);
+            slot.addView(iv, ilp);
+            loadThumb(e, iv);
+        } else {
+            TextView icon = Ui.text(this, glyphFor(e), 20, p.fg);
+            icon.setGravity(Gravity.CENTER);
+            slot.addView(icon, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER));
+        }
 
         LinearLayout col = Ui.col(this);
         TextView name = Ui.text(this, e.name, 14, p.fg);
@@ -526,6 +570,55 @@ public class MainActivity extends Activity {
             }
         });
         return row;
+    }
+
+    private void loadThumb(final Entry e, final ImageView view) {
+        final String path = e.file.getAbsolutePath();
+        final String key = path + "@" + e.time;
+        Bitmap cached = thumbCache.get(key);
+        if (cached != null) {
+            view.setImageBitmap(cached);
+            return;
+        }
+        final String mime = e.mime;
+        thumbPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                final Bitmap bmp = decodeThumb(path, mime);
+                if (bmp == null) return;
+                thumbCache.put(key, bmp);
+                uiThread.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (path.equals(view.getTag())) view.setImageBitmap(bmp);
+                    }
+                });
+            }
+        });
+    }
+
+    private Bitmap decodeThumb(String path, String mime) {
+        try {
+            if (mime.startsWith("video/")) {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    return ThumbnailUtils.createVideoThumbnail(
+                            new File(path), new Size(160, 160), null);
+                }
+                return ThumbnailUtils.createVideoThumbnail(
+                        path, MediaStore.Video.Thumbnails.MINI_KIND);
+            }
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, bounds);
+            int sample = 1;
+            int w = bounds.outWidth, h = bounds.outHeight;
+            while (w / sample > 320 || h / sample > 320) sample *= 2;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            return BitmapFactory.decodeFile(path, opts);
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     private Comparator<Entry> comparator() {
@@ -846,6 +939,7 @@ public class MainActivity extends Activity {
         items.add(("date".equals(sort) ? "✓ " : "") + "по дате");
         items.add(("size".equals(sort) ? "✓ " : "") + "по размеру");
         items.add(("скрытые файлы: " + (hidden ? "видны" : "скрыты")));
+        items.add("миниатюры фото и видео: " + (thumbs ? "вкл" : "выкл"));
         items.add("диагностика");
         if (!hasAccess()) items.add("разрешить доступ");
 
@@ -873,6 +967,10 @@ public class MainActivity extends Activity {
                             fillList();
                         } else if (pick.startsWith("скрытые")) {
                             hidden = !hidden;
+                            save();
+                            refresh();
+                        } else if (pick.startsWith("миниатюры")) {
+                            thumbs = !thumbs;
                             save();
                             refresh();
                         } else if (pick.equals("диагностика")) {
@@ -963,7 +1061,8 @@ public class MainActivity extends Activity {
     }
 
     private void save() {
-        prefs.edit().putString("sort", sort).putBoolean("hidden", hidden).apply();
+        prefs.edit().putString("sort", sort).putBoolean("hidden", hidden)
+                .putBoolean("thumbs", thumbs).apply();
     }
 
     // ---------------------------------------------------------------- адаптеры
