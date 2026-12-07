@@ -3,6 +3,9 @@ package app.files;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -31,12 +34,15 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
@@ -59,8 +65,10 @@ public class MainActivity extends Activity {
     private final List<Entry> shown = new ArrayList<Entry>();
 
     private LinearLayout header;
-    private FrameLayout content;
-    private ListView list;
+    private LinearLayout content;
+    private ScrollView scroller;
+    private LinearLayout rows;
+    private int limit = 300;
     private TextView empty;
     private LinearLayout permBox;
     private TextView pathView;
@@ -72,6 +80,8 @@ public class MainActivity extends Activity {
 
     private SharedPreferences prefs;
     private boolean loadFailed = false;
+    private int sdk;
+    private String lastError = "";
     private String sort = "name";
     private boolean hidden = false;
 
@@ -123,8 +133,10 @@ public class MainActivity extends Activity {
         sort = prefs.getString("sort", "name");
         hidden = prefs.getBoolean("hidden", false);
 
-        root = Environment.getExternalStorageDirectory();
+        sdk = Build.VERSION.SDK_INT;
+        root = pickRoot();
         dir = root;
+        log("=== запуск " + appVersion());
 
         getWindow().setBackgroundDrawable(new ColorDrawable(p.bg));
         getWindow().setStatusBarColor(p.bg);
@@ -259,49 +271,24 @@ public class MainActivity extends Activity {
         rootBox.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        content = new FrameLayout(this);
+        content = Ui.col(this);
         rootBox.addView(content, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        list = new ListView(this);
-        list.setDivider(null);
-        list.setDividerHeight(0);
-        list.setCacheColorHint(Color.TRANSPARENT);
-        list.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 16));
-        list.setClipToPadding(false);
-        list.setAdapter(new EntryAdapter());
-        list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
-            @Override
-            public void onItemClick(AdapterView<?> parent, View v, int position, long id) {
-                Entry e = shown.get(position);
-                if (e.isDir) {
-                    openDir(e.file);
-                } else {
-                    openWith(e.file);
-                }
-            }
-        });
-        list.setOnItemLongClickListener(new AdapterView.OnItemLongClickListener() {
-            @Override
-            public boolean onItemLongClick(AdapterView<?> parent, View v, int position, long id) {
-                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
-                fileMenu(shown.get(position).file);
-                return true;
-            }
-        });
-        content.addView(list, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rows = Ui.col(this);
+        content.addView(rows, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         empty = Ui.text(this, "", 12, p.muted);
         empty.setGravity(Gravity.CENTER);
+        empty.setPadding(0, Ui.dp(this, 40), 0, Ui.dp(this, 40));
         empty.setVisibility(View.GONE);
-        content.addView(empty, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER));
+        content.addView(empty, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         permBox = Ui.col(this);
         permBox.setGravity(Gravity.CENTER);
-        Ui.pad(permBox, this, 28, 20, 28, 20);
+        Ui.pad(permBox, this, 28, 40, 28, 40);
         permBox.setVisibility(View.GONE);
 
         TextView permTitle = Ui.bold(this, "проводник не видит файлы", 15, p.fg);
@@ -327,11 +314,15 @@ public class MainActivity extends Activity {
         });
         permBox.addView(allow);
 
-        content.addView(permBox, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER));
+        content.addView(permBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        setContentView(rootBox);
+        scroller = new ScrollView(this);
+        scroller.setFillViewport(true);
+        scroller.addView(rootBox, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        setContentView(scroller);
     }
 
     private void toggleSearch() {
@@ -349,12 +340,46 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- файлы
 
-    private boolean hasAccess() {
-        if (Build.VERSION.SDK_INT >= 30) {
+    private boolean manageGranted() {
+        if (Build.VERSION.SDK_INT < 30) return false;
+        try {
             return Environment.isExternalStorageManager();
+        } catch (Throwable t) {
+            return false;
         }
+    }
+
+    private boolean readGranted() {
         return checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
                 == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasAccess() {
+        if (Build.VERSION.SDK_INT >= 30) return manageGranted();
+        return readGranted();
+    }
+
+    /** Ищет корень общей памяти, который реально виден и не пуст. */
+    private File pickRoot() {
+        File primary = Environment.getExternalStorageDirectory();
+        List<File> candidates = new ArrayList<File>();
+        candidates.add(primary);
+        candidates.add(new File("/storage/emulated/0"));
+        candidates.add(new File("/sdcard"));
+        candidates.add(new File("/storage/self/primary"));
+        File best = primary;
+        for (File c : candidates) {
+            if (c == null) continue;
+            try {
+                if (!c.isDirectory()) continue;
+                File[] fs = c.listFiles();
+                log("корень " + c.getAbsolutePath() + ": " + (fs == null ? "null" : fs.length + " эл."));
+                if (fs != null && fs.length > 0) return c;
+            } catch (Throwable t) {
+                log("корень " + c.getAbsolutePath() + ": " + t);
+            }
+        }
+        return best;
     }
 
     private void requestAccess() {
@@ -380,12 +405,16 @@ public class MainActivity extends Activity {
     private void refresh() {
         boolean access = hasAccess();
         permBox.setVisibility(access ? View.GONE : View.VISIBLE);
-        list.setVisibility(access ? View.VISIBLE : View.GONE);
+        rows.setVisibility(access ? View.VISIBLE : View.GONE);
         up.setVisibility(dir != null && !dir.equals(root) ? View.VISIBLE : View.INVISIBLE);
+        log("refresh: sdk=" + sdk + " access=" + access
+                + " manage=" + manageGranted() + " read=" + readGranted()
+                + " root=" + (root == null ? "null" : root.getAbsolutePath()));
         if (!access) {
             pathView.setText("/sdcard");
             title.setText("Проводник");
-            empty.setVisibility(View.GONE);
+            empty.setText("нет доступа к файлам");
+            empty.setVisibility(View.VISIBLE);
             return;
         }
         if (dir == null || !dir.exists() || !dir.isDirectory()) dir = root;
@@ -400,8 +429,9 @@ public class MainActivity extends Activity {
         dir = d;
         query = "";
         if (searchBox != null) searchBox.setText("");
+        limit = 300;
         refresh();
-        list.setSelection(0);
+        if (scroller != null) scroller.scrollTo(0, 0);
     }
 
     private void load() {
@@ -410,7 +440,9 @@ public class MainActivity extends Activity {
         File[] fs = null;
         try {
             fs = dir.listFiles();
-        } catch (Exception ignored) {
+        } catch (Throwable t) {
+            lastError = String.valueOf(t);
+            log("listFiles(" + dir + "): " + t);
         }
         if (fs == null) {
             loadFailed = true;
@@ -429,14 +461,87 @@ public class MainActivity extends Activity {
             if (needle.isEmpty() || e.name.toLowerCase(Locale.ROOT).contains(needle)) shown.add(e);
         }
         Collections.sort(shown, comparator());
-        ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
+        if (pathView != null) {
+            pathView.setText(friendlyPath(dir) + " · " + shown.size() + " эл.");
+        }
+
+        rows.removeAllViews();
         if (shown.isEmpty()) {
             empty.setText(loadFailed ? "нет доступа к этой папке"
                     : needle.isEmpty() ? "папка пустая" : "ничего не найдено");
             empty.setVisibility(View.VISIBLE);
-        } else {
-            empty.setVisibility(View.GONE);
+            return;
         }
+        empty.setVisibility(View.GONE);
+
+        int count = Math.min(shown.size(), limit);
+        for (int i = 0; i < count; i++) rows.addView(rowFor(shown.get(i)));
+        if (shown.size() > count) {
+            final int more = shown.size() - count;
+            TextView rest = Ui.text(this, "показать ещё " + more + "…", 12, p.accent);
+            rest.setGravity(Gravity.CENTER);
+            rest.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+            rest.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    limit += 300;
+                    fillList();
+                }
+            });
+            rows.addView(rest);
+        }
+        log("список: " + shown.size() + " эл., строк " + rows.getChildCount()
+                + ", rows " + rows.getWidth() + "x" + rows.getHeight());
+    }
+
+    private View rowFor(final Entry e) {
+        LinearLayout row = Ui.row(this);
+        Ui.pad(row, this, 8, 8, 8, 8);
+        row.setMinimumHeight(Ui.dp(this, 56));
+        row.setBackground(Ui.ripple(Color.TRANSPARENT, this, 10, p.accentSoft));
+
+        TextView icon = Ui.text(this, glyphFor(e), 20, p.fg);
+        icon.setGravity(Gravity.CENTER);
+        icon.setWidth(Ui.dp(this, 34));
+        row.addView(icon);
+
+        LinearLayout col = Ui.col(this);
+        TextView name = Ui.text(this, e.name, 14, p.fg);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        TextView meta = Ui.text(this, metaFor(e), 10, p.muted);
+        meta.setSingleLine(true);
+        col.addView(name);
+        col.addView(meta);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        clp.leftMargin = Ui.dp(this, 8);
+        row.addView(col, clp);
+
+        if (e.isDir) {
+            TextView arrow = Ui.text(this, "›", 17, p.muted);
+            row.addView(arrow);
+        }
+
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (e.isDir) {
+                    openDir(e.file);
+                } else {
+                    openWith(e.file);
+                }
+            }
+        });
+        row.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                fileMenu(e.file);
+                return true;
+            }
+        });
+        return row;
     }
 
     private Comparator<Entry> comparator() {
@@ -757,6 +862,7 @@ public class MainActivity extends Activity {
         items.add(("date".equals(sort) ? "✓ " : "") + "по дате");
         items.add(("size".equals(sort) ? "✓ " : "") + "по размеру");
         items.add(("скрытые файлы: " + (hidden ? "видны" : "скрыты")));
+        items.add("диагностика");
         if (!hasAccess()) items.add("разрешить доступ");
 
         new AlertDialog.Builder(this)
@@ -785,11 +891,90 @@ public class MainActivity extends Activity {
                             hidden = !hidden;
                             save();
                             refresh();
+                        } else if (pick.equals("диагностика")) {
+                            diagnostics();
                         } else if (pick.equals("разрешить доступ")) {
                             requestAccess();
                         }
                     }
                 })
+                .show();
+    }
+
+    private void log(String s) {
+        String line = System.currentTimeMillis() / 1000 + " " + s + "\n";
+        List<File> targets = new ArrayList<File>();
+        try {
+            if (root != null) targets.add(new File(new File(root, "Download"), "provodnik.log"));
+        } catch (Throwable ignored) {
+        }
+        try {
+            File ext = getExternalFilesDir(null);
+            if (ext != null) targets.add(new File(ext, "provodnik.log"));
+        } catch (Throwable ignored) {
+        }
+        try {
+            targets.add(new File(getFilesDir(), "provodnik.log"));
+        } catch (Throwable ignored) {
+        }
+        for (File f : targets) {
+            try {
+                FileOutputStream out = new FileOutputStream(f, true);
+                out.write(line.getBytes("UTF-8"));
+                out.close();
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private String appVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private void diagnostics() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("андроид: ").append(Build.VERSION.RELEASE).append(" (SDK ").append(sdk).append(")\n");
+        sb.append("версия приложения: ").append(appVersion()).append("\n");
+        sb.append("доступ ко всем файлам: ").append(manageGranted() ? "есть" : "нет").append("\n");
+        sb.append("разрешение на чтение: ").append(readGranted() ? "есть" : "нет").append("\n");
+        sb.append("корень: ").append(root == null ? "null" : root.getAbsolutePath()).append("\n");
+        String[] paths = {"/storage/emulated/0", "/sdcard", "/storage/self/primary"};
+        for (String pth : paths) {
+            File c = new File(pth);
+            String cnt;
+            try {
+                File[] fs = c.listFiles();
+                cnt = fs == null ? "null (" + (c.canRead() ? "читается" : "нет чтения") + ")" : fs.length + " эл.";
+            } catch (Throwable t) {
+                cnt = t.getClass().getSimpleName();
+            }
+            sb.append(pth).append(": ").append(cnt).append("\n");
+        }
+        sb.append("текущая папка: ").append(friendlyPath(dir))
+                .append(" · ").append(shown.size()).append(" эл.").append("\n");
+        sb.append("список: ").append(rows == null ? "-" : rows.getWidth() + "x" + rows.getHeight());
+        sb.append(", строк: ").append(rows == null ? "-" : rows.getChildCount());
+        sb.append(", экран: ").append(scroller == null ? "-" : scroller.getHeight()).append("\n");
+        if (!lastError.isEmpty()) sb.append("ошибка: ").append(lastError).append("\n");
+        final String text = sb.toString();
+        log("диагностика: " + text.replace("\n", " | "));
+        new AlertDialog.Builder(this)
+                .setTitle("диагностика")
+                .setMessage(text)
+                .setPositiveButton("копировать", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        cm.setPrimaryClip(ClipData.newPlainText("диагностика", text));
+                        toast("скопировано");
+                    }
+                })
+                .setNegativeButton("закрыть", null)
                 .show();
     }
 
@@ -826,68 +1011,6 @@ public class MainActivity extends Activity {
 
     static final class Holder {
         TextView icon, name, meta, arrow;
-    }
-
-    private final class EntryAdapter extends BaseAdapter {
-        @Override
-        public int getCount() {
-            return shown.size();
-        }
-
-        @Override
-        public Object getItem(int position) {
-            return shown.get(position);
-        }
-
-        @Override
-        public long getItemId(int position) {
-            return position;
-        }
-
-        @Override
-        public View getView(int position, View convert, ViewGroup parent) {
-            View v = convert;
-            Holder h;
-            if (v == null) {
-                LinearLayout row = Ui.row(MainActivity.this);
-                Ui.pad(row, MainActivity.this, 8, 6, 8, 6);
-                row.setMinimumHeight(Ui.dp(MainActivity.this, 56));
-                row.setBackground(Ui.ripple(Color.TRANSPARENT, MainActivity.this, 10, p.accentSoft));
-
-                h = new Holder();
-                h.icon = Ui.text(MainActivity.this, "", 20, p.fg);
-                h.icon.setGravity(Gravity.CENTER);
-                h.icon.setWidth(Ui.dp(MainActivity.this, 34));
-                row.addView(h.icon);
-
-                LinearLayout col = Ui.col(MainActivity.this);
-                h.name = Ui.text(MainActivity.this, "", 14, p.fg);
-                h.name.setSingleLine(true);
-                h.name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-                h.meta = Ui.text(MainActivity.this, "", 10, p.muted);
-                h.meta.setSingleLine(true);
-                col.addView(h.name);
-                col.addView(h.meta);
-                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                clp.leftMargin = Ui.dp(MainActivity.this, 8);
-                row.addView(col, clp);
-
-                h.arrow = Ui.text(MainActivity.this, "›", 17, p.muted);
-                row.addView(h.arrow);
-
-                row.setTag(h);
-                v = row;
-            } else {
-                h = (Holder) v.getTag();
-            }
-            Entry e = shown.get(position);
-            h.icon.setText(glyphFor(e));
-            h.name.setText(e.name);
-            h.meta.setText(metaFor(e));
-            h.arrow.setVisibility(e.isDir ? View.VISIBLE : View.GONE);
-            return v;
-        }
     }
 
     private final class AppAdapter extends BaseAdapter {
