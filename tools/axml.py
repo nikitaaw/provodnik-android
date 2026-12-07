@@ -220,7 +220,7 @@ def build(root):
 
 def manifest():
     return El("manifest", [(None, "package", "app.files"),
-                           ("versionCode", 3), ("versionName", "1.2")], [
+                           ("versionCode", 4), ("versionName", "1.3")], [
         El("uses-sdk", [("minSdkVersion", 26), ("targetSdkVersion", 34)]),
         El("uses-permission", [("name", "android.permission.READ_EXTERNAL_STORAGE"),
                                ("maxSdkVersion", 32)]),

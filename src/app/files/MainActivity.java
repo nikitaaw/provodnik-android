@@ -66,9 +66,8 @@ public class MainActivity extends Activity {
 
     private LinearLayout header;
     private LinearLayout content;
-    private ScrollView scroller;
-    private LinearLayout rows;
-    private int limit = 300;
+    private ListView list;
+    private EntryAdapter listAdapter;
     private TextView empty;
     private LinearLayout permBox;
     private TextView pathView;
@@ -268,27 +267,35 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1));
         llp.topMargin = Ui.dp(this, 8);
         header.addView(line);
-        rootBox.addView(header, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        content = Ui.col(this);
-        rootBox.addView(content, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // шапка живёт как header списка: без вложенной прокрутки и без весов
+        list = new ListView(this);
+        list.setDivider(null);
+        list.setDividerHeight(0);
+        list.setCacheColorHint(Color.TRANSPARENT);
+        list.setPadding(Ui.dp(this, 6), Ui.dp(this, 0), Ui.dp(this, 6), Ui.dp(this, 16));
+        list.setClipToPadding(false);
+        list.setItemsCanFocus(true);
+        list.addHeaderView(header, null, false);
+        listAdapter = new EntryAdapter();
+        list.setAdapter(listAdapter);
 
-        rows = Ui.col(this);
-        content.addView(rows, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(p.bg);
+        frame.addView(list, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         empty = Ui.text(this, "", 12, p.muted);
         empty.setGravity(Gravity.CENTER);
-        empty.setPadding(0, Ui.dp(this, 40), 0, Ui.dp(this, 40));
+        empty.setPadding(Ui.dp(this, 20), 0, Ui.dp(this, 20), 0);
         empty.setVisibility(View.GONE);
-        content.addView(empty, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        frame.addView(empty, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER));
 
         permBox = Ui.col(this);
         permBox.setGravity(Gravity.CENTER);
-        Ui.pad(permBox, this, 28, 40, 28, 40);
+        Ui.pad(permBox, this, 28, 20, 28, 20);
         permBox.setVisibility(View.GONE);
 
         TextView permTitle = Ui.bold(this, "проводник не видит файлы", 15, p.fg);
@@ -314,15 +321,12 @@ public class MainActivity extends Activity {
         });
         permBox.addView(allow);
 
-        content.addView(permBox, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        frame.addView(permBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER));
 
-        scroller = new ScrollView(this);
-        scroller.setFillViewport(true);
-        scroller.addView(rootBox, new ScrollView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        setContentView(frame);
 
-        setContentView(scroller);
     }
 
     private void toggleSearch() {
@@ -405,7 +409,7 @@ public class MainActivity extends Activity {
     private void refresh() {
         boolean access = hasAccess();
         permBox.setVisibility(access ? View.GONE : View.VISIBLE);
-        rows.setVisibility(access ? View.VISIBLE : View.GONE);
+        list.setVisibility(access ? View.VISIBLE : View.GONE);
         up.setVisibility(dir != null && !dir.equals(root) ? View.VISIBLE : View.INVISIBLE);
         log("refresh: sdk=" + sdk + " access=" + access
                 + " manage=" + manageGranted() + " read=" + readGranted()
@@ -429,9 +433,8 @@ public class MainActivity extends Activity {
         dir = d;
         query = "";
         if (searchBox != null) searchBox.setText("");
-        limit = 300;
         refresh();
-        if (scroller != null) scroller.scrollTo(0, 0);
+        if (list != null) list.setSelection(0);
     }
 
     private void load() {
@@ -464,34 +467,15 @@ public class MainActivity extends Activity {
         if (pathView != null) {
             pathView.setText(friendlyPath(dir) + " · " + shown.size() + " эл.");
         }
-
-        rows.removeAllViews();
+        listAdapter.notifyDataSetChanged();
         if (shown.isEmpty()) {
             empty.setText(loadFailed ? "нет доступа к этой папке"
                     : needle.isEmpty() ? "папка пустая" : "ничего не найдено");
             empty.setVisibility(View.VISIBLE);
-            return;
+        } else {
+            empty.setVisibility(View.GONE);
         }
-        empty.setVisibility(View.GONE);
-
-        int count = Math.min(shown.size(), limit);
-        for (int i = 0; i < count; i++) rows.addView(rowFor(shown.get(i)));
-        if (shown.size() > count) {
-            final int more = shown.size() - count;
-            TextView rest = Ui.text(this, "показать ещё " + more + "…", 12, p.accent);
-            rest.setGravity(Gravity.CENTER);
-            rest.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
-            rest.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    limit += 300;
-                    fillList();
-                }
-            });
-            rows.addView(rest);
-        }
-        log("список: " + shown.size() + " эл., строк " + rows.getChildCount()
-                + ", rows " + rows.getWidth() + "x" + rows.getHeight());
+        log("список: " + shown.size() + " эл., строк на экране " + list.getChildCount());
     }
 
     private View rowFor(final Entry e) {
@@ -957,9 +941,9 @@ public class MainActivity extends Activity {
         }
         sb.append("текущая папка: ").append(friendlyPath(dir))
                 .append(" · ").append(shown.size()).append(" эл.").append("\n");
-        sb.append("список: ").append(rows == null ? "-" : rows.getWidth() + "x" + rows.getHeight());
-        sb.append(", строк: ").append(rows == null ? "-" : rows.getChildCount());
-        sb.append(", экран: ").append(scroller == null ? "-" : scroller.getHeight()).append("\n");
+        sb.append("список: ").append(list == null ? "-" : list.getWidth() + "x" + list.getHeight());
+        sb.append(", видимых строк: ").append(list == null ? "-" : list.getChildCount());
+        sb.append(", элементов: ").append(shown.size()).append("\n");
         if (!lastError.isEmpty()) sb.append("ошибка: ").append(lastError).append("\n");
         final String text = sb.toString();
         log("диагностика: " + text.replace("\n", " | "));
@@ -1011,6 +995,28 @@ public class MainActivity extends Activity {
 
     static final class Holder {
         TextView icon, name, meta, arrow;
+    }
+
+    private final class EntryAdapter extends BaseAdapter {
+        @Override
+        public int getCount() {
+            return shown.size();
+        }
+
+        @Override
+        public Object getItem(int position) {
+            return shown.get(position);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
+        }
+
+        @Override
+        public View getView(int position, View convert, ViewGroup parent) {
+            return rowFor(shown.get(position));
+        }
     }
 
     private final class AppAdapter extends BaseAdapter {
